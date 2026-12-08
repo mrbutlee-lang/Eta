@@ -109,7 +109,11 @@ internal object SettingsDataStore {
             }
     }
 
-    suspend fun subagentSettings(): SubagentSettings = subagentSettingsFlow().first()
+    suspend fun subagentSettings(): SubagentSettings {
+        ensureInitialized()
+        val raw = dataStore.data.first()[SUBAGENT_SETTINGS] ?: return SubagentSettings()
+        return speechJson.decodeFromString<SubagentSettings>(raw)
+    }
 
     suspend fun setSubagentSettings(settings: SubagentSettings) {
         ensureInitialized()
