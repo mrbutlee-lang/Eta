@@ -12,6 +12,7 @@ import kotlinx.serialization.Serializable
 internal data class SubagentSettings(
     val modelId: String? = null,
     val reasoningEffort: String? = null,
+    val routing: SubagentModelRouting = SubagentModelRouting(),
 ) {
     val resolvedReasoningEffort: ReasoningEffort?
         get() = ReasoningEffort.fromWireValue(reasoningEffort)
