@@ -1,5 +1,6 @@
 package io.github.mangi.eta.ui.screens.subagent
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -40,6 +42,7 @@ import io.github.mangi.eta.agent.subagent.SubagentProfile
 import io.github.mangi.eta.agent.subagent.SubagentProfileCatalog
 import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.data.model.ReasoningEffort
+import io.github.mangi.eta.data.model.SubagentModelRouting
 import io.github.mangi.eta.data.model.SubagentSettings
 import io.github.mangi.eta.data.model.enabledModel
 import io.github.mangi.eta.data.provider.BuiltinProviders
@@ -54,8 +57,12 @@ import io.github.mangi.eta.ui.components.StatusError
 import io.github.mangi.eta.ui.components.TopBarActionButton
 import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
 import io.github.mangi.eta.ui.model.AgentModelPickerProjector
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -96,6 +103,8 @@ internal fun SubagentSettingsScreen(
 ) {
     val scope = rememberCoroutineScope()
     val resources = LocalResources.current
+    val context = LocalContext.current
+    val settingsWrites = remember { Mutex() }
     val agentPrefs = remember { Prefs.localAgentPreferences() }
     val defaultEnabled = Prefs.Keys.BOOLEAN_DEFAULTS.getValue(Prefs.Keys.AGENT_SUBAGENT_ENABLED)
     var subagentEnabled by remember(agentPrefs) {
@@ -189,6 +198,23 @@ internal fun SubagentSettingsScreen(
             }
         }
     }
+    fun updateSettings(transform: (SubagentSettings) -> SubagentSettings) {
+        scope.launch {
+            settingsWrites.withLock {
+                try {
+                    val latest = RuntimeConfigRepository.subagentSettingsFlow().first()
+                    RuntimeConfigRepository.setSubagentSettings(transform(latest))
+                } catch (_: IOException) {
+                    Toast.makeText(context, R.string.subagent_settings_save_failed, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+    val updateRouting: ((SubagentModelRouting) -> SubagentModelRouting) -> Unit = { transform ->
+        updateSettings { latest -> latest.copy(routing = transform(latest.routing)) }
+    }
+    val routingEditor = remember { SubagentRoutingEditorState() }
+
     val onSelectModel: (String?) -> Unit = { modelId ->
         showModelSheet = false
         val target = (modelId?.takeIf { it.isNotBlank() }?.let { providers.enabledModel(it) })
@@ -196,31 +222,15 @@ internal fun SubagentSettingsScreen(
         val newCapabilities = target?.let { (provider, model) ->
             RuntimeConfigRepository.reasoningCapabilities(provider, model)
         }
-        val currentEffort = subagentSettings.resolvedReasoningEffort
-        val compatibleEffort = if (
-            currentEffort != null &&
-            newCapabilities?.selectableEfforts?.contains(currentEffort) == true
-        ) {
-            currentEffort.wireValue
-        } else {
-            null
-        }
-        scope.launch {
-            RuntimeConfigRepository.setSubagentSettings(
-                subagentSettings.copy(
-                    modelId = modelId,
-                    reasoningEffort = compatibleEffort,
-                ),
-            )
+        updateSettings { latest ->
+            val compatibleEffort = latest.resolvedReasoningEffort
+                ?.takeIf { newCapabilities?.selectableEfforts?.contains(it) == true }
+            latest.copy(modelId = modelId, reasoningEffort = compatibleEffort?.wireValue)
         }
     }
     val onEffortChange: (Int) -> Unit = { index ->
         val chosen = effortOptions.getOrNull(index)
-        scope.launch {
-            RuntimeConfigRepository.setSubagentSettings(
-                subagentSettings.copy(reasoningEffort = chosen?.wireValue),
-            )
-        }
+        updateSettings { latest -> latest.copy(reasoningEffort = chosen?.wireValue) }
     }
     val onStartEditProfile: (SubagentProfile) -> Unit = { profile ->
         val toolsText = profile.explicitTools
@@ -336,6 +346,12 @@ internal fun SubagentSettingsScreen(
                     onSelectModel = onSelectModel,
                 )
             }
+
+            SubagentRoutingOverlays(
+                editor = routingEditor,
+                pickerState = pickerState,
+                updateRouting = updateRouting,
+            )
 
             val currentProfile = inspectedProfile ?: retainedProfile
             GlassBottomSheet(
@@ -495,6 +511,15 @@ internal fun SubagentSettingsScreen(
                     )
                 }
             }
+        }
+
+        item(key = "model_routing") {
+            SubagentRoutingPreferences(
+                routing = subagentSettings.routing,
+                enabled = subagentEnabled,
+                editor = routingEditor,
+                updateRouting = updateRouting,
+            )
         }
 
         item(key = "builtin_group") {

@@ -1,6 +1,7 @@
 package io.github.mangi.eta.data.repository
 
 import android.content.SharedPreferences
+import io.github.mangi.eta.agent.subagent.SubagentRuntimePlan
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
 import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.data.datastore.SettingsDataStore
@@ -19,6 +20,8 @@ import io.github.mangi.eta.data.model.ProviderAuthModes
 import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.model.SubagentSettings
 import io.github.mangi.eta.data.model.enabledModel
+import io.github.mangi.eta.data.model.isRoutingActive
+import io.github.mangi.eta.data.model.orderedModelIds
 import io.github.mangi.eta.data.model.runtimeProviderType
 import io.github.mangi.eta.data.model.selectedOrFirstModel
 import io.github.mangi.eta.data.provider.GeminiModelCapabilities
@@ -30,6 +33,10 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 internal object RuntimeConfigRepository {
+    private val SUBAGENT_ROUTING_PROTECTED_FIELDS = setOf(
+        "model", "models", "fallbacks", "route", "tools", "tool_choice", "tool_config", "toolConfig",
+        "functions", "function_call", "previous_response_id", "previous_interaction_id",
+    )
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -164,49 +171,66 @@ internal object RuntimeConfigRepository {
         )
     }
 
-    /**
-     * 解析 Subagent 实际运行所用的模型配置。
-     *
-     * 指定了独立子模型且该模型仍处于启用状态时优先使用子模型，否则平滑回退到主模型；
-     * 工具开关继承父请求，并强制关闭 `subagentTools` 防止递归派发。
-     */
-    suspend fun subagentRuntimeConfig(
+    /** Resolve routing before any child can send its prompt. An active route never uses the legacy fallback. */
+    suspend fun subagentRuntimePlan(
         primaryConfig: AgentModelClient.ModelConfig,
-    ): AgentModelClient.ModelConfig {
+        requestedGroupId: String? = null,
+        preferredModelId: String? = null,
+    ): SubagentRuntimePlan {
         val settings = SettingsDataStore.subagentSettings()
-        val secondaryModelId = settings.modelId?.takeIf { it.isNotBlank() }
-        val resolvedSecondary = if (secondaryModelId != null) {
+        val routing = settings.routing
+        val modelIds = routing.orderedModelIds(requestedGroupId, preferredModelId)
+        val legacyModelId = settings.modelId?.takeIf { it.isNotBlank() }
+        val providers = if (modelIds.isNotEmpty() || (!routing.isRoutingActive && legacyModelId != null)) {
             ProviderRepository.ensureBuiltInsMerged()
-            ProviderRepository.allProviders().enabledModel(secondaryModelId)
+            ProviderRepository.allProviders()
         } else {
-            null
+            emptyList()
         }
-        val base = resolvedSecondary?.let { (provider, model) ->
-            buildRuntimeConfig(provider, model)
-        } ?: primaryConfig
-        val explicitEffort = settings.resolvedReasoningEffort
-        val effort = when {
-            explicitEffort != null -> {
-                val capabilities = base.reasoningCapabilities
-                when {
-                    capabilities != null -> capabilities.normalize(explicitEffort)
+        val candidates = if (routing.isRoutingActive) {
+            modelIds.mapNotNull { modelId ->
+                val (provider, model) = providers.enabledModel(modelId) ?: return@mapNotNull null
+                if (!routing.allowCrossProvider && provider.id != primaryConfig.providerId) return@mapNotNull null
+                SubagentRuntimePlan.Candidate(model.id, buildRuntimeConfig(provider, model))
+            }
+        } else {
+            val legacy = providers.enabledModel(legacyModelId)
+            listOf(
+                if (legacy == null) SubagentRuntimePlan.Candidate(null, primaryConfig)
+                else SubagentRuntimePlan.Candidate(legacy.model.id, buildRuntimeConfig(legacy.provider, legacy.model)),
+            )
+        }
+        return SubagentRuntimePlan(
+            routingActive = routing.isRoutingActive,
+            groupId = requestedGroupId ?: routing.manualGroupId.takeUnless { routing.automatic },
+            maxConcurrent = routing.maxConcurrent.coerceIn(1, 64),
+            maxAttempts = routing.maxAttempts.coerceIn(1, 10),
+            candidates = candidates.map { candidate ->
+                val base = candidate.config
+                val explicitEffort = settings.resolvedReasoningEffort
+                val effort = when {
+                    explicitEffort == null -> base.effectiveReasoningEffort
+                    base.reasoningCapabilities != null -> base.reasoningCapabilities.normalize(explicitEffort)
                     explicitEffort == ReasoningEffort.OFF -> ReasoningEffort.OFF
                     else -> base.effectiveReasoningEffort
                 }
-            }
-            resolvedSecondary != null -> base.effectiveReasoningEffort
-            else -> primaryConfig.effectiveReasoningEffort
-        }
-        return base.copy(
-            terminalTools = primaryConfig.terminalTools,
-            browserTools = primaryConfig.browserTools,
-            deviceDirectTools = primaryConfig.deviceDirectTools,
-            deviceSensitiveReadTools = primaryConfig.deviceSensitiveReadTools,
-            deviceSensitiveActionTools = primaryConfig.deviceSensitiveActionTools,
-            subagentTools = false,
-            thinkingEnabled = effort.enablesReasoning,
-            reasoningEffort = effort,
-            autoCompactionEnabled = primaryConfig.autoCompactionEnabled,
+                candidate.copy(config = base.copy(
+                    terminalTools = primaryConfig.terminalTools,
+                    browserTools = primaryConfig.browserTools,
+                    deviceDirectTools = primaryConfig.deviceDirectTools,
+                    deviceSensitiveReadTools = primaryConfig.deviceSensitiveReadTools,
+                    deviceSensitiveActionTools = primaryConfig.deviceSensitiveActionTools,
+                    subagentTools = false,
+                    hostedWebSearchEnabled = base.hostedWebSearchEnabled &&
+                        (!routing.isRoutingActive || primaryConfig.usesHostedWebSearch),
+                    customBody = if (routing.isRoutingActive) {
+                        base.customBody.filterNot { it.key in SUBAGENT_ROUTING_PROTECTED_FIELDS }
+                    } else base.customBody,
+                    thinkingEnabled = effort.enablesReasoning,
+                    reasoningEffort = effort,
+                    autoCompactionEnabled = primaryConfig.autoCompactionEnabled,
+                ))
+            },
         )
     }
 

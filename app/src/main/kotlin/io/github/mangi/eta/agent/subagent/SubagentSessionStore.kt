@@ -17,7 +17,23 @@ internal object SubagentSessionStore {
         val profile: SubagentProfile,
         @Volatile var history: List<AgentModelClient.ConversationMessage> = emptyList(),
         val running: AtomicBoolean = AtomicBoolean(false),
-    )
+    ) {
+        var lastCandidate: SubagentRuntimePlan.Candidate? = null
+            private set
+        var providerSessionId: String? = null
+            private set
+
+        // Caller holds the running flag; release it only after the terminal event is published.
+        fun saveHistory(
+            updatedHistory: List<AgentModelClient.ConversationMessage>,
+            candidate: SubagentRuntimePlan.Candidate? = null,
+            sessionId: String? = null,
+        ) {
+            history = boundHistory(updatedHistory)
+            lastCandidate = candidate
+            providerSessionId = sessionId
+        }
+    }
 
     private class ConversationBucket {
         val sequence = AtomicInteger(0)
