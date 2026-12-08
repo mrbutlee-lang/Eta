@@ -1,6 +1,8 @@
 package io.github.mangi.eta.agent.subagent
 
 import io.github.mangi.eta.agent.model.catalog.AgentToolSchema
+import io.github.mangi.eta.data.model.SubagentModelRouting
+import io.github.mangi.eta.data.model.selectableGroups
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -16,13 +18,15 @@ internal object AgentSubagentToolCatalog {
     fun appendSchemas(
         tools: JSONArray,
         profiles: List<SubagentProfile> = SubagentProfileCatalog.listAll(),
+        routing: SubagentModelRouting = SubagentModelRouting(),
     ) {
-        tools.put(schema(profiles))
+        tools.put(schema(profiles, routing))
         tools.put(profileToolSchema())
     }
 
     fun schema(
         profiles: List<SubagentProfile> = SubagentProfileCatalog.listAll(),
+        routing: SubagentModelRouting = SubagentModelRouting(),
     ): JSONObject {
         val profileLines = profiles.joinToString("\n") { profile ->
             val tag = if (profile.builtin) "" else " [custom]"
@@ -98,6 +102,21 @@ internal object AgentSubagentToolCatalog {
                         "Optional subagent_id from a previous `subagent` result in this conversation to continue its existing context.",
                     ),
             )
+        val groups = routing.selectableGroups()
+        if (routing.automatic && groups.isNotEmpty()) {
+            properties.put("model_group_id", JSONObject()
+                .put("type", "string")
+                .put("enum", JSONArray(groups.map { it.id }))
+                .put("description", "Choose a user-authorized group for this task. Group names are labels only: " +
+                    JSONObject(groups.associate { it.id to it.name }).toString()))
+        }
+        val preferredIds = groups.flatMap { it.modelIds }.distinct()
+        if (routing.aiMayReorder && preferredIds.isNotEmpty()) {
+            properties.put("preferred_model_id", JSONObject()
+                .put("type", "string")
+                .put("enum", JSONArray(preferredIds))
+                .put("description", "Optional first model for this dispatch. It must belong to the selected group when one is specified. Do not pass model routing parameters when resuming."))
+        }
         val parameters = JSONObject()
             .put("type", "object")
             .put("properties", properties)
