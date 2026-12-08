@@ -45,6 +45,8 @@ import io.github.mangi.eta.core.safeLogType
 import io.github.mangi.eta.data.repository.AgentMemoryRepository
 import io.github.mangi.eta.data.repository.ImageGenSettingsRepository
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
+import io.github.mangi.eta.data.model.SubagentModelRouting
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -308,12 +310,11 @@ internal class AgentRuntimeRunExecutor(
             val subagentExecutor = SubagentExecutor(
                 conversationKey = browserKey,
                 parentController = runController,
-                configProvider = {
-                    val rawSubagentConfig = runBlocking {
-                        RuntimeConfigRepository.subagentRuntimeConfig(request.config)
-                    }
-                    AgentRuntimePolicy.constrain(rawSubagentConfig, currentPermissions())
+                planProvider = { groupId, preferredModelId ->
+                    runBlocking { RuntimeConfigRepository.subagentRuntimePlan(request.config, groupId, preferredModelId) }
                 },
+                constrainConfig = { AgentRuntimePolicy.constrain(it, currentPermissions()) },
+                isSubagentAllowed = subagentAllowed,
                 capabilitiesProvider = { AgentToolCapabilities.capture(appContext) },
                 baseToolExecutor = routingExecutor,
                 skillContext = skillContext,
@@ -359,6 +360,9 @@ internal class AgentRuntimeRunExecutor(
                     supportsHistoryTool(request.operation),
                 includeScheduledSelfRunTools = scheduledRunContext != null,
                 includeImageGenTool = imageGenEnabled,
+                subagentRouting = if (subagentAllowed()) runBlocking {
+                    RuntimeConfigRepository.subagentSettingsFlow().first().routing
+                } else SubagentModelRouting(),
             )
             val scheduledToolFilter: ((JSONArray) -> JSONArray)? =
                 if (scheduledRunContext != null && !scheduledRunContext.capabilities.guiTools) {
@@ -642,8 +646,9 @@ internal class AgentRuntimeRunExecutor(
             includeScheduledManageTool: Boolean = false,
             includeScheduledSelfRunTools: Boolean = false,
             includeImageGenTool: Boolean = false,
+            subagentRouting: SubagentModelRouting = SubagentModelRouting(),
         ): JSONArray = JSONArray(mcpTools.toString()).also { tools ->
-            if (subagentAllowed) AgentSubagentToolCatalog.appendSchemas(tools)
+            if (subagentAllowed) AgentSubagentToolCatalog.appendSchemas(tools, routing = subagentRouting)
             if (includeHistoryTool) tools.put(AgentConversationToolCatalog.schema())
             if (includeScheduledManageTool) ScheduledTaskToolCatalog.appendManageTool(tools)
             if (includeScheduledSelfRunTools) ScheduledTaskToolCatalog.appendSelfRunTools(tools)
