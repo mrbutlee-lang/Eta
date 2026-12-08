@@ -127,6 +127,7 @@ internal object AgentModelClient {
         toolFilter: ((JSONArray) -> JSONArray)? = null,
         onContextSnapshot: (AgentContextSnapshot) -> Unit = {},
         onTranscript: (List<ConversationMessage>) -> Unit = {},
+        modelRequestRetries: Int = AgentModelRetry.DEFAULT_MAX_RETRIES,
         onEvent: (AgentEvent) -> Unit = {}
     ): ModelResponse.Text {
         config.validate()
@@ -262,6 +263,7 @@ internal object AgentModelClient {
             roleplayContext = roleplayContext,
             initialSupplementIndex = initialSupplementIndex,
             toolsForRound = ::toolsForRound,
+            modelRetry = AgentModelRetry(maxRetries = modelRequestRetries),
         )
         val result = try {
             if (compactOnly) loop.compactOnly() else loop.run()
